@@ -1,0 +1,48 @@
+Cronos - servidor de OCR
+Copyright (C) 2026 os contribuidores do Cronos
+
+Este programa e software livre: voce pode redistribui-lo e/ou modifica-lo sob os termos da
+GNU Affero General Public License, versao 3, publicada pela Free Software Foundation.
+Ele e distribuido SEM NENHUMA GARANTIA. Veja o arquivo LICENSE.
+
+O Cronos e um fork nao oficial do Project Nox (https://github.com/ProjectNox-org/project-nox-app)
+e nao tem vinculo com ele.
+
+------------------------------------------------------------------------------------------------
+Modelos e programas de terceiros
+------------------------------------------------------------------------------------------------
+Nada da lista abaixo vem neste repositorio. Os scripts baixar_modelos.py e exportar_layout.py
+baixam cada item da fonte original, para a maquina de quem usa. Cada item segue a sua propria licenca.
+
+* Deteccao de baloes: YOLO11 de segmentacao treinado no Manga109
+  https://huggingface.co/mednasserallah/manga109-segmentation-bubble-onnx
+  Os dados do Manga109 so podem ser usados de forma nao comercial / academica.
+  O modelo se baseia no trabalho MangaSegmentation (Xie et al., CVPR 2025).
+
+* Mascara das letras: comic-text-detector (dmMaze), em ONNX
+  https://huggingface.co/mayocream/comic-text-detector-onnx
+  Licenca GPL-3.0.
+
+* Remocao da letra sobre o desenho: LaMa para manga, em ONNX
+  https://huggingface.co/mayocream/lama-manga-onnx
+  Veja a licenca na pagina do modelo.
+
+* Leitura do texto: PP-OCRv6 (PaddleOCR), rodando pelo RapidOCR
+  https://github.com/RapidAI/RapidOCR
+  https://huggingface.co/Kellenok/PP-OCRv6_manga
+  Licenca Apache-2.0.
+
+* Segunda leitura do japones: manga-ocr-base-CPT-flex (muscgab), em ONNX fp16 (hon-lu)
+  https://huggingface.co/hon-lu/manga-ocr-base-CPT-flex-onnx-fp16
+  Licenca CC BY-NC-SA 4.0: somente uso nao comercial.
+
+* Layout da pagina (opcional, gerado localmente): koharu RF-DETR Seg
+  https://huggingface.co/mayocream/koharu-layout-highres
+  Licenca Apache-2.0. Foi treinado com dados derivados do Manga109 (uso academico).
+
+* Acesso de fora de casa: cloudflared
+  https://github.com/cloudflare/cloudflared
+  Licenca Apache-2.0.
+
+Por causa das licencas nao comerciais acima, o conjunto servidor + modelos deve ser usado
+somente de forma gratuita e nao comercial.

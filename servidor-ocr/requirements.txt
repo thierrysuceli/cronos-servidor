@@ -1,0 +1,11 @@
+onnxruntime-gpu[cuda,cudnn]==1.22.0
+openvino==2026.5.0
+rapidocr==3.10.0
+fastapi==0.165.2
+uvicorn==0.55.0
+opencv-python-headless==5.1.0.95
+numpy==2.5.5
+pillow==13.0.0
+pyclipper==1.4.0
+shapely==2.2.0
+certifi

@@ -1,0 +1,17 @@
+# segredos gerados pelo servidor na primeira vez que liga: nunca subir
+senha*
+chave.txt
+canal.txt
+
+# baixados ou gerados localmente
+servidor-ocr/modelos/
+servidor-ocr/bin/
+servidor-ocr/.venv*/
+servidor-ocr/cache_openvino/
+servidor-ocr/resultados/
+servidor-ocr/cmp/
+servidor-ocr/out/
+__pycache__/
+*.pyc
+kernel.errors.txt
+*.log
