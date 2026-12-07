@@ -48,6 +48,11 @@ O modelo que encontra os quadros e define a ordem de leitura não tem uma versã
 
 Sem esse modelo, o servidor funciona do mesmo jeito: a página só não é refinada em segundo plano.
 
+## Autores
+
+- Thierry ([@thierrysuceli](https://github.com/thierrysuceli)), dono do projeto.
+- Claude (Anthropic), colaborador.
+
 ## Licença
 
 - O código deste repositório é **AGPL-3.0**: veja `LICENSE`.
