@@ -67,6 +67,9 @@ import segunda_leitura
 import remoto
 import texto_ctd
 
+
+SINTETICOS = os.environ.get("EXP_SINTETICOS", "0") != "0"  # EXPERIMENTAL
+
 AQUI = Path(__file__).resolve().parent
 PORTA = int(os.environ.get("OCR_PORTA", "8777"))
 # aceita o celular por padrao (Wi-Fi de casa ou Tailscale); OCR_SO_PC=1 = so este PC (emulador por 10.0.2.2)
@@ -391,6 +394,43 @@ def eh_lixo(ln: dict, idioma: str) -> bool:
     return not any(c.isalpha() for c in texto)  # so numeros/simbolos fora de balao
 
 
+_SOSIAS = str.maketrans({"ー": "-", "一": "-", "－": "-", "―": "-", "丨": "I", "｜": "I", "口": "O", "〇": "O",
+                         "！": "!", "？": "?", "，": ",", "．": ".", "：": ":", "；": ";", "（": "(", "）": ")",
+                         "～": "~", "〜": "~", "「": '"', "」": '"', "『": '"', "』": '"', "。": ".", "、": ",",
+                         "・": ".", "…": "...", "‥": ".."})
+
+
+def trocar_sosias(linhas: list[dict]) -> int:
+    """EXPERIMENTAL. Pagina em lingua latina: o leitor (treinado em japones) as vezes devolve o sosia
+    japones de um sinal ("IーI" por "I-I", "WHAT？"). A linha era jogada fora como lixo (ideograma em pagina
+    latina) e o texto original sobrava no balao. Troca so quando o resto da linha e latino."""
+    n = 0
+    for ln in linhas:
+        t = ln["texto"]
+        if not _CJK.search(t) and t.isascii():
+            continue
+        novo = t.translate(_SOSIAS)
+        if novo != t and not _CJK.search(novo):
+            ln["texto"] = novo
+            n += 1
+    return n
+
+
+def resgatar_numeros(linhas: list[dict], lixo: list[bool]) -> None:
+    """EXPERIMENTAL. Linha so de numeros/sinais fora de balao ("201...", "100%") era descartada, e o
+    original sobrava ao lado da traducao ("Room" traduzido, "201..." intacto). Fica quando tem numero, a
+    leitura e firme e esta colada (mesmo bloco) em uma linha boa."""
+    from limpeza import _agrupar, caixa_linha
+    caixas = [caixa_linha(ln) for ln in linhas]
+    for g in _agrupar(caixas):
+        if not any(not lixo[i] and linhas[i].get("balao") is None for i in g):
+            continue
+        for i in g:
+            ln = linhas[i]
+            if lixo[i] and ln["confianca"] >= 0.75 and any(c.isdigit() for c in ln["texto"])                     and not _CJK.search(ln["texto"]):
+                lixo[i] = False
+
+
 def baloes_e_letras(img: np.ndarray):
     """Na placa Intel, um depois do outro (enquanto a NVIDIA le o texto): baloes e mascara das letras."""
     brutos = detector_baloes().detectar(img)
@@ -467,6 +507,92 @@ def reler_misturadas(motor: RapidOCR, img: np.ndarray, linhas: list[dict]) -> in
             ln["texto"] = " ".join(_CJK.sub("", texto).split())
         trocadas += 1
     return trocadas
+
+
+def partir_linhas_de_dois_baloes(motor: RapidOCR, img: np.ndarray, linhas: list[dict], brutos: list) -> int:
+    """EXP: dois baloes grudados lado a lado: o leitor as vezes devolve UMA linha atravessando os dois
+    ("ALL CHASING   DAWNBARTH"). Onde o balao tem linhas lado a lado (limpeza._colunas), a linha que cruza o vao
+    e cortada no maior espaco em branco perto dele e cada metade e lida de novo."""
+    import limpeza
+    if not limpeza.COLUNAS:
+        return 0
+    caixas = [limpeza.caixa_linha(ln) for ln in linhas]
+    cinza = None
+    novas, tirar = [], set()
+    for b in brutos:
+        x1, y1, x2, y2 = b.caixa
+        dentro = []
+        for i, (lx1, ly1, lx2, ly2) in enumerate(caixas):
+            cx, cy = (lx1 + lx2) // 2 - x1, (ly1 + ly2) // 2 - y1
+            if 0 <= cy < b.mascara.shape[0] and 0 <= cx < b.mascara.shape[1] and b.mascara[cy, cx]:
+                dentro.append(i)
+        if len(dentro) < 2:
+            continue
+        cx_ = [caixas[i] for i in dentro]
+        col = limpeza._colunas(cx_)
+        if not col:
+            continue
+        # o vao: entre o par lado a lado mais afastado (o mesmo que _colunas usou)
+        par = [(max(A[0], B[0]) - min(A[2], B[2]), min(A[2], B[2]), max(A[0], B[0])) for k, A in enumerate(cx_) for B in cx_[k + 1:]
+               if min(A[3], B[3]) - max(A[1], B[1]) > 0.5 * min(A[3] - A[1], B[3] - B[1])]
+        vao, g1, g2 = max(par)
+        meio = (g1 + g2) / 2
+        for i in dentro:
+            a, c, d, e = caixas[i]
+            h = e - c
+            if i in tirar or a > meio - 1.0 * h or d < meio + 1.0 * h or h > d - a:
+                continue
+            if cinza is None:
+                cinza = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            rec = cinza[c:e, a:d].astype(np.int16)
+            tinta = (np.abs(rec - np.median(rec)) > 60).any(axis=0)
+            # maior trecho sem tinta que encosta na faixa do vao
+            # trechos sem tinta dentro da linha; o vao entre os baloes e o que fica na faixa do vao e e bem maior
+            # que os espacos entre palavras da propria linha
+            vaos, k = [], 0
+            while k < len(tinta):
+                if not tinta[k]:
+                    f = k
+                    while f < len(tinta) and not tinta[f]:
+                        f += 1
+                    if k > 0 and f < len(tinta) and f - k >= 0.15 * h:
+                        vaos.append((k, f))
+                    k = f
+                else:
+                    k += 1
+            na_faixa = [v for v in vaos if a + v[0] < g2 + h and a + v[1] > g1 - h]
+            melhor = max(na_faixa, key=lambda v: v[1] - v[0], default=None)
+            if melhor is not None:
+                outros = [v[1] - v[0] for v in vaos if v != melhor]
+                if outros and melhor[1] - melhor[0] < 1.5 * max(outros):
+                    melhor = None
+            if melhor is None or melhor[0] < 0.5 * h or len(tinta) - melhor[1] < 0.5 * h:
+                continue
+            metades = []
+            for xa, xb in ((a, a + melhor[0]), (a + melhor[1], d)):
+                pad = max(4, h // 4)
+                crop = img[max(0, c - 2):e + 2, max(0, xa - pad):xb + pad]
+                try:
+                    r = motor(crop, use_det=False, use_cls=False, use_rec=True)
+                    t, conf = (r.txts[0], float(r.scores[0])) if r.txts else ("", 0.0)
+                except Exception:
+                    t, conf = "", 0.0
+                if len(t.strip()) < 1 or conf < 0.5:
+                    metades = None
+                    break
+                ln = dict(linhas[i])
+                ln["caixa"] = [[xa, c], [xb, c], [xb, e], [xa, e]]
+                ln["texto"], ln["confianca"] = t, round(conf, 4)
+                metades.append(ln)
+            if metades:
+                tirar.add(i)
+                novas.extend((i, m_) for m_ in metades)
+    if tirar:
+        por_linha = {}
+        for i, ln in novas:
+            por_linha.setdefault(i, []).append(ln)
+        linhas[:] = [x for i, ln in enumerate(linhas) for x in (por_linha[i] if i in tirar else [ln])]
+    return len(tirar)
 
 
 def _baloes_vazios(brutos: list, linhas: list[dict]) -> list:
@@ -570,19 +696,30 @@ def processar(dados: bytes, idioma: str, layout: "layout_rf.Layout | None" = Non
         brutos, letra, blocos, ms_letras = futuro.result()
         extras = ler_faltantes(motor, img, linhas, list(blocos or []) + _baloes_vazios(brutos, linhas), letra)
         if idioma == "en":  # so onde eh_lixo descarta ideograma
+            trocar_sosias(linhas)
             reler_misturadas(motor, img, linhas)
+        partidas = partir_linhas_de_dois_baloes(motor, img, linhas, brutos)
         t_baloes = time.perf_counter()
     finally:
         q.put(motor)  # a placa ja pode ler a proxima pagina; o resto e so processador
     brutos = separar_baloes(img, brutos, linhas)
+    n_detector = len(brutos)
+    if SINTETICOS:
+        import baloes_sinteticos  # so no servidor experimental
+        brutos = brutos + baloes_sinteticos.achar(img, brutos, linhas, letra)
     baloes = baloes_da_pagina(brutos, linhas)
+    for b in baloes[n_detector:]:
+        b["sintetico"] = True
     if idioma == "ja":
         linhas = juntar_furigana(linhas)
-    linhas = [ln for ln in linhas if not eh_lixo(ln, idioma)]
+    lixo = [eh_lixo(ln, idioma) for ln in linhas]
+    if idioma == "en":
+        resgatar_numeros(linhas, lixo)
+    linhas = [ln for ln, fora in zip(linhas, lixo) if not fora]
     if layout is not None:
         layout_uso.marcar_sfx(linhas, layout)  # "tipo": "sfx"
     estilo_linhas(img, linhas, letra)  # cor, contorno e degrade da letra original (antes de apagar)
-    cores, remendos = limpar(img, brutos, linhas, letra)
+    cores, remendos = limpar(img, brutos, linhas, letra, frozenset(range(n_detector, len(brutos))))
     for b, bruto, cor in zip(baloes, brutos, cores):
         b.update(cor)
         b["tipo"] = tipo_balao(img, bruto, cor.get("fundo"))

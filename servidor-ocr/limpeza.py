@@ -7,6 +7,7 @@ Depois de ler o texto e achar os baloes:
      entao o desenho e as cores (webtoon colorido, degrade) continuam como estavam.
 """
 import base64
+import os
 
 import cv2
 import numpy as np
@@ -47,6 +48,33 @@ def _agrupar(caixas: list) -> list[list[int]]:
     for i in range(len(caixas)):
         grupos.setdefault(raiz(i), []).append(i)
     return list(grupos.values())
+
+
+COLUNAS = os.environ.get("EXP_COLUNAS", "1") != "0"
+
+
+def _colunas(caixas: list) -> list[list[int]] | None:
+    """EXP: duas linhas deitadas NA MESMA ALTURA, lado a lado com vao entre elas, dentro do mesmo balao = duas falas
+    (dois baloes grudados que o modelo devolveu como um). Um paragrafo nunca tem duas linhas na mesma altura.
+    Devolve as linhas repartidas em esquerda/direita, ou None."""
+    par = None
+    for a in range(len(caixas)):
+        for b in range(a + 1, len(caixas)):
+            A, B = caixas[a], caixas[b]
+            if A[3] - A[1] > A[2] - A[0] or B[3] - B[1] > B[2] - B[0]:
+                continue  # coluna vertical (japones)
+            h = min(A[3] - A[1], B[3] - B[1])
+            sobe = min(A[3], B[3]) - max(A[1], B[1])
+            vao = max(A[0], B[0]) - min(A[2], B[2])
+            if sobe > 0.5 * h and vao > 0.3 * h and (par is None or vao > par[0]):
+                par = (vao, a, b) if A[0] < B[0] else (vao, b, a)
+    if par is None:
+        return None
+    _, e, d = par
+    corte = (caixas[e][2] + caixas[d][0]) / 2
+    esq = [i for i, c in enumerate(caixas) if (c[0] + c[2]) / 2 < corte]
+    dir_ = [i for i, c in enumerate(caixas) if (c[0] + c[2]) / 2 >= corte]
+    return [esq, dir_] if esq and dir_ else None
 
 
 def _contorno(mascara: np.ndarray, x1: int, y1: int) -> np.ndarray:
@@ -176,6 +204,23 @@ def _dividir(img: np.ndarray, b: Balao, grupos: list[list[int]], caixas: list) -
     tabela = np.zeros(int(perto.max()) + 1, np.int32)
     tabela[1:len(ys) + 1] = sementes[ys, xs]
     mapa = tabela[perto]
+    if COLUNAS:
+        # EXP: cada parte fica com um pedaco so; ilhas (uma linha cercada pela outra parte) passam para a vizinha
+        mapa = np.where(m > 0, mapa, 0)
+        for k in range(1, len(grupos) + 1):
+            n, rot, est, _ = cv2.connectedComponentsWithStats((mapa == k).astype(np.uint8))
+            if n <= 2:
+                continue
+            maior = 1 + int(np.argmax(est[1:, cv2.CC_STAT_AREA]))
+            for c in range(1, n):
+                if c == maior:
+                    continue
+                ilha = rot == c
+                borda = cv2.dilate(ilha.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool) & ~ilha
+                viz = mapa[borda]
+                viz = viz[(viz > 0) & (viz != k)]
+                if len(viz):
+                    mapa[ilha] = np.bincount(viz).argmax()
     partes = []
     for k in range(1, len(grupos) + 1):
         sub = (mapa == k) & (m > 0)
@@ -200,6 +245,8 @@ def separar_baloes(img: np.ndarray, baloes: list[Balao], linhas: list[dict]) -> 
             if 0 <= cy < b.mascara.shape[0] and 0 <= cx < b.mascara.shape[1] and b.mascara[cy, cx]:
                 dentro.append(i)
         grupos = _agrupar([caixas[i] for i in dentro])
+        if COLUNAS and len(grupos) == 1:
+            grupos = _colunas([caixas[i] for i in dentro]) or grupos
         partes = None
         if len(grupos) >= 2:
             partes = _dividir(img, b, [[dentro[i] for i in g] for g in grupos], caixas)
@@ -377,6 +424,10 @@ def tipo_balao(img: np.ndarray, b: Balao, fundo_hex: str | None) -> str:
     return "caixa" if area / max(1.0, w * h) > 0.9 and cantos <= 6 else "fala"
 
 
+import os
+HALO = os.environ.get("EXP_HALO", "0") != "0"  # EXPERIMENTAL
+VARRER_SOBRAS = os.environ.get("EXP_SOBRAS", "1") != "0"  # EXPERIMENTAL
+DEBUG_SOBRAS = False
 LETRA_MIN = 0.3  # probabilidade do detector de letras a partir da qual o pixel e letra
 
 
@@ -539,12 +590,13 @@ def _reconstruir_texturas(limpa: np.ndarray, mexeu: np.ndarray, mascara: np.ndar
 
 
 def limpar(img: np.ndarray, baloes: list[Balao], linhas: list[dict],
-           letra: np.ndarray | None = None) -> tuple[list[dict], list[dict]]:
+           letra: np.ndarray | None = None, sinteticos: frozenset = frozenset()) -> tuple[list[dict], list[dict]]:
     """Devolve (cores de cada balao, remendos). Remendo = pedaco da pagina ja sem o texto original.
     letra = probabilidade de letra por pixel (texto_ctd), ou None."""
     H, W = img.shape[:2]
     texto = np.zeros((H, W), np.uint8)
     por_balao: dict[int, np.ndarray] = {}
+    alt_linha: dict[int, float] = {}  # altura da maior linha lida em cada balao
 
     interiores = []
     for b in baloes:
@@ -569,6 +621,7 @@ def limpar(img: np.ndarray, baloes: list[Balao], linhas: list[dict],
         caixa = cv2.dilate(caixa, np.ones((2 * pad + 1, 2 * pad + 1), np.uint8))
         i = ln.get("balao")
         if i is not None:
+            alt_linha[i] = max(alt_linha.get(i, 0.0), float(h))
             # dentro do balao: apaga a caixa toda da linha, mas so no miolo do balao (a borda fica intacta)
             b = baloes[i]
             inter = np.zeros_like(caixa)
@@ -583,7 +636,7 @@ def limpar(img: np.ndarray, baloes: list[Balao], linhas: list[dict],
             exata = np.zeros_like(caixa)
             cv2.fillPoly(exata, [np.asarray(ln["caixa"], np.int32) - np.array([ax1, ay1])], 1)
             sobra = exata & (1 - inter)
-            if sobra.any():
+            if sobra.any() and i not in sinteticos:  # balao sintetico: nada fora da area que ele achou
                 recorte = img[ay1:ay2, ax1:ax2].astype(np.int16)
                 anel = np.concatenate([recorte[0], recorte[-1], recorte[:, 0], recorte[:, -1]])
                 tracos = np.abs(recorte - np.median(anel, axis=0)).max(axis=2) > 48
@@ -632,6 +685,39 @@ def limpar(img: np.ndarray, baloes: list[Balao], linhas: list[dict],
         cores.append(cor)
         if not so_texto.any():
             continue
+        if VARRER_SOBRAS and letra is not None and alt_linha.get(i):
+            # EXPERIMENTAL. Sobras: letra que ficou no miolo do balao sem nenhuma linha lida por cima ("I-I" que
+            # o leitor nao leu, pingo, ponta de letra inclinada fora da caixa da linha). O balao vai receber a
+            # traducao: letra original que sobra nele e erro. Entra na limpeza o traco solto (nao encosta na
+            # beira do miolo, como faz o desenho que invade o balao), do tamanho de uma letra, que o detector
+            # de letras reconhece como letra.
+            tinta = ((np.abs(regiao.astype(np.int16) - fundo).max(axis=2) > 60) & miolo & ~so_texto).astype(np.uint8)
+            ns, rs, ss, _ = cv2.connectedComponentsWithStats(tinta, 8)
+            if ns > 1:
+                prob = letra[y1:y2, x1:x2][:miolo.shape[0], :miolo.shape[1]] > 0.5
+                beira = miolo & ~(cv2.erode(miolo.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0)
+                lado = 1.5 * alt_linha[i]
+                ok = (ss[:, cv2.CC_STAT_WIDTH] <= lado) & (ss[:, cv2.CC_STAT_HEIGHT] <= lado)
+                ok &= np.bincount(rs[prob], minlength=ns) >= 0.3 * ss[:, cv2.CC_STAT_AREA]
+                ok &= np.bincount(rs[beira], minlength=ns) == 0
+                ok[0] = False
+                # traco da grossura das letras lidas neste balao: mancha cheia (ponta de cabelo, sombra) que o
+                # detector de letras confunde com letra e mais grossa que qualquer letra do texto
+                lidas = ((np.abs(regiao.astype(np.int16) - fundo).max(axis=2) > 60) & so_texto).astype(np.uint8)
+                dl = cv2.distanceTransform(lidas, cv2.DIST_L2, 3)
+                meia_txt = float(np.percentile(dl[dl > 0], 95)) if (dl > 0).any() else 0.0
+                dt = cv2.distanceTransform(tinta, cv2.DIST_L2, 3)
+                for k in np.nonzero(ok)[0]:
+                    meia = float(dt[rs == k].max())
+                    if DEBUG_SOBRAS:
+                        print(f"    sobra balao {i}: {ss[k][:4]} meia {meia:.1f} texto {meia_txt:.1f}")
+                    if meia > 1.3 * meia_txt + 0.5:
+                        ok[k] = False
+                sobra = ok[rs]
+                if sobra.any() and sobra.sum() <= 0.6 * int(so_texto.sum()):
+                    sobra = (cv2.dilate(sobra.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0) & miolo & ~so_texto
+                    so_texto = so_texto | sobra
+                    texto[y1:y2, x1:x2][sobra] = 1
         # desenho que invade a area do texto (cabelo, mao, borda quebrada): tracos escuros que ficam
         # quase todos FORA das linhas de texto nao sao letra; nao apaga nem borra
         dif = np.abs(regiao.astype(np.int16) - fundo).max(axis=2)
@@ -708,7 +794,20 @@ def limpar(img: np.ndarray, baloes: list[Balao], linhas: list[dict],
         zona = alvo
         colorido = float(cv2.cvtColor(rec, cv2.COLOR_BGR2HSV)[..., 1].mean()) > 25
         escuro = anel.sum() >= 8 and float(np.median(cv2.cvtColor(rec, cv2.COLOR_BGR2GRAY)[anel])) < 90
-        if colorido or escuro:
+        # EXPERIMENTAL. Letra com halo/contorno (branco em volta de letra preta sobre reticula): a faixa colada
+        # na letra tem cor diferente do fundo mais longe. Apagando so a letra, o halo sobra como um fantasma
+        # com o formato do texto. Com halo, a faixa entra na reconstrucao.
+        halo = False
+        if HALO and g >= 3 and not (colorido or escuro):
+            k1, k2, k3 = (int(0.8 * g) | 1), (int(2.0 * g) | 1), (int(3.2 * g) | 1)
+            d1 = cv2.dilate(alvo, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k1, k1))) > 0
+            d2 = cv2.dilate(alvo, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k2, k2))) > 0
+            d3 = cv2.dilate(alvo, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k3, k3))) > 0
+            colado, longe_ = d1 & (alvo == 0), d3 & ~d2
+            if colado.sum() >= 20 and longe_.sum() >= 20:
+                ca, cl = np.median(rec[colado], axis=0), np.median(rec[longe_], axis=0)
+                halo = float(np.abs(ca.astype(np.int16) - cl.astype(np.int16)).max()) > 40
+        if colorido or escuro or halo:
             kk = int(max(5, min(25, 1.2 * g))) | 1
             zona = cv2.dilate(alvo, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kk, kk)))
             zona &= (m | ~em_balao[y1:y2, x1:x2]).astype(np.uint8)
